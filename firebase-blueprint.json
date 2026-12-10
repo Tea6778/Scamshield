@@ -1,0 +1,217 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public-safe user profile settings and display information.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google Sign-In.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document storing the user's verified email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address.",
+          "minLength": 3,
+          "maxLength": 320
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "PhishingScan": {
+      "title": "PhishingScan",
+      "description": "Saved phishing and scam scan record analyzed by the AI detection service.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who ran the scan.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["email", "sms", "chat"],
+          "description": "Message channel evaluated."
+        },
+        "sender": {
+          "type": "string",
+          "description": "Optional sender address or phone number.",
+          "maxLength": 256
+        },
+        "subject": {
+          "type": "string",
+          "description": "Optional email subject line.",
+          "maxLength": 300
+        },
+        "body": {
+          "type": "string",
+          "description": "Scanned message or email body text.",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "urls": {
+          "type": "string",
+          "description": "Extracted or provided URLs string.",
+          "maxLength": 2000
+        },
+        "classification": {
+          "type": "string",
+          "enum": ["legitimate", "suspicious", "phishing"],
+          "description": "Overall verdict classification."
+        },
+        "threatCategory": {
+          "type": "string",
+          "enum": [
+            "legitimate",
+            "credential_phishing",
+            "financial_scam",
+            "business_email_compromise",
+            "malware_delivery",
+            "spam_solicitation"
+          ],
+          "description": "Primary threat category identified by Gemini Decision 1."
+        },
+        "riskScore": {
+          "type": "number",
+          "description": "Composite risk score from 0 to 100."
+        },
+        "phishingProbability": {
+          "type": "number",
+          "description": "Calibrated phishing/scam probability from 0 to 1."
+        },
+        "urgencyProbability": {
+          "type": "number",
+          "description": "Calibrated urgency/coercion probability from 0 to 1."
+        },
+        "confidence": {
+          "type": "number",
+          "description": "Model confidence from 0.5 to 1."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Concise forensic summary of the verdict.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "recommendedAction": {
+          "type": "string",
+          "description": "Recommended user remediation step.",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "indicators": {
+          "type": "array",
+          "description": "Up to 12 detected phishing indicators.",
+          "maxLength": 12
+        },
+        "datasetMatch": {
+          "type": "string",
+          "description": "Closest matching corpus source from naserabdullahalam/phishing-email-dataset.",
+          "maxLength": 120
+        },
+        "analystNote": {
+          "type": "string",
+          "description": "Optional user triage note.",
+          "maxLength": 1000
+        },
+        "userDisposition": {
+          "type": "string",
+          "enum": ["unreviewed", "confirmed_threat", "false_positive", "quarantined"],
+          "description": "User triage disposition status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when scan was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when scan was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "channel",
+        "sender",
+        "subject",
+        "body",
+        "urls",
+        "classification",
+        "threatCategory",
+        "riskScore",
+        "phishingProbability",
+        "urgencyProbability",
+        "confidence",
+        "summary",
+        "recommendedAction",
+        "indicators",
+        "datasetMatch",
+        "userDisposition",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile metadata without PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII subcollection storing the user's verified email."
+    },
+    "/scans/{scanId}": {
+      "schema": { "$ref": "#/entities/PhishingScan" },
+      "description": "User-owned phishing and scam scan records."
+    }
+  }
+}

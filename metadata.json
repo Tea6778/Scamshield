@@ -1,0 +1,6 @@
+{
+  "name": "SentinelMail",
+  "description": "AI-powered desktop phishing and scam scanner for emails and messages, powered by Gemini Decision 1 and the Kaggle phishing email corpus.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
