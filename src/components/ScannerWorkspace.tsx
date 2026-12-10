@@ -1,21 +1,35 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
-  AlertOctagon,
-  AlertTriangle,
   BookmarkCheck,
   BookmarkPlus,
-  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileUp,
-  Link2,
   Mail,
   MessageSquare,
+  Plus,
   RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import { BENCHMARK_SAMPLES, type BenchmarkSample } from '../data/phishingDataset';
-import type { AnalyzeApiResponse, ScanChannel } from '../types/scan';
+import { BENCHMARK_SAMPLES } from '../data/phishingDataset';
+import {
+  getRiskEmoji,
+  type AnalyzeApiResponse,
+  type ScanChannel,
+} from '../types/scan';
+
+export interface InboxMessageItem {
+  id: string;
+  channel: ScanChannel;
+  sender: string;
+  subject: string;
+  urls: string;
+  body: string;
+  receivedAtLabel: string;
+  status: 'pending' | 'scanning' | 'done' | 'error';
+  analysis: AnalyzeApiResponse | null;
+  error?: string;
+}
 
 interface ScannerWorkspaceProps {
   channel: ScanChannel;
@@ -29,26 +43,28 @@ interface ScannerWorkspaceProps {
   body: string;
   setBody: (v: string) => void;
   analysis: AnalyzeApiResponse | null;
+  setAnalysis: (a: AnalyzeApiResponse | null) => void;
   isAnalyzing: boolean;
   analyzeError: string | null;
-  onAnalyze: () => Promise<void>;
+  onAnalyzeText: (
+    payload: {
+      body: string;
+      sender: string;
+      subject: string;
+      urls: string;
+      channel: ScanChannel;
+    },
+    options?: { silent?: boolean },
+  ) => Promise<AnalyzeApiResponse>;
   onReset: () => void;
   isSignedIn: boolean;
   isSaving: boolean;
   savedScanId: string | null;
+  setSavedScanId: (id: string | null) => void;
   saveError: string | null;
   onSaveScan: () => Promise<void>;
   onSignIn: () => Promise<void>;
 }
-
-const THREAT_CATEGORY_LABELS: Record<string, string> = {
-  legitimate: 'Legitimate Communication',
-  credential_phishing: 'Credential Phishing',
-  financial_scam: 'Financial / Advance-Fee Scam',
-  business_email_compromise: 'Business Email Compromise',
-  malware_delivery: 'Malware / Payload Lure',
-  spam_solicitation: 'Unsolicited Spam',
-};
 
 function extractUrlsFromText(text: string): string {
   const matches = text.match(/https?:\/\/[^\s<>"')\]]+/gi);
@@ -84,6 +100,25 @@ function parseEmlText(raw: string): {
   };
 }
 
+const INITIAL_INBOX: InboxMessageItem[] = BENCHMARK_SAMPLES.map((sample, index) => ({
+  id: sample.id,
+  channel: sample.channel,
+  sender: sample.sender,
+  subject: sample.subject,
+  urls: sample.urls,
+  body: sample.body,
+  receivedAtLabel: index === 0 ? 'Just now' : index === 1 ? '12 min ago' : index === 2 ? '1 hr ago' : 'Earlier today',
+  status: 'pending',
+  analysis: null,
+}));
+
+function getEmojiTitle(emoji: string): string {
+  if (emoji === '🚨') return 'Danger — Likely scam or phishing';
+  if (emoji === '⚠️') return 'Be careful — Unusual signs';
+  if (emoji === '✅') return 'Looks safe';
+  return 'Checking message';
+}
+
 export function ScannerWorkspace({
   channel,
   setChannel,
@@ -96,27 +131,157 @@ export function ScannerWorkspace({
   body,
   setBody,
   analysis,
+  setAnalysis,
   isAnalyzing,
   analyzeError,
-  onAnalyze,
+  onAnalyzeText,
   onReset,
   isSignedIn,
   isSaving,
   savedScanId,
+  setSavedScanId,
   saveError,
   onSaveScan,
   onSignIn,
 }: ScannerWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [selectedSampleId, setSelectedSampleId] = useState<string>('');
+  const [mode, setMode] = useState<'inbox' | 'paste'>('inbox');
+  const [inbox, setInbox] = useState<InboxMessageItem[]>(INITIAL_INBOX);
+  const [selectedInboxId, setSelectedInboxId] = useState<string>(INITIAL_INBOX[0].id);
+  const [showExtraFields, setShowExtraFields] = useState(false);
+  const [showMoreDetails, setShowMoreDetails] = useState(false);
 
-  const handleLoadSample = (sample: BenchmarkSample) => {
-    setSelectedSampleId(sample.id);
-    setChannel(sample.channel);
-    setSender(sample.sender);
-    setSubject(sample.subject);
-    setUrls(sample.urls);
-    setBody(sample.body);
+  // Track last auto-scanned fingerprint in paste mode to avoid duplicate calls
+  const lastScannedKeyRef = useRef<string>('');
+  const autoScanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoScanStartedRef = useRef<boolean>(false);
+
+  // Automatically scan incoming inbox messages one by one when the workspace opens
+  useEffect(() => {
+    if (autoScanStartedRef.current) return;
+    autoScanStartedRef.current = true;
+
+    let cancelled = false;
+
+    async function runAutoInboxScan() {
+      for (const item of INITIAL_INBOX) {
+        if (cancelled) break;
+        setInbox((prev) =>
+          prev.map((m) => (m.id === item.id ? { ...m, status: 'scanning' } : m)),
+        );
+        try {
+          const result = await onAnalyzeText(
+            {
+              body: item.body,
+              sender: item.sender,
+              subject: item.subject,
+              urls: item.urls,
+              channel: item.channel,
+            },
+            { silent: true },
+          );
+          if (cancelled) break;
+          setInbox((prev) =>
+            prev.map((m) =>
+              m.id === item.id ? { ...m, status: 'done', analysis: result } : m,
+            ),
+          );
+        } catch (err) {
+          if (cancelled) break;
+          const msg = err instanceof Error ? err.message : 'Unable to check message';
+          setInbox((prev) =>
+            prev.map((m) =>
+              m.id === item.id ? { ...m, status: 'error', error: msg } : m,
+            ),
+          );
+        }
+      }
+    }
+
+    void runAutoInboxScan();
+    return () => {
+      cancelled = true;
+    };
+  }, [onAnalyzeText]);
+
+  // Keep parent form synced when user clicks an inbox message (for saving to Firestore)
+  const selectedInboxMessage = inbox.find((m) => m.id === selectedInboxId) ?? inbox[0];
+
+  useEffect(() => {
+    if (mode !== 'inbox' || !selectedInboxMessage) return;
+    setChannel(selectedInboxMessage.channel);
+    setSender(selectedInboxMessage.sender);
+    setSubject(selectedInboxMessage.subject);
+    setUrls(selectedInboxMessage.urls);
+    setBody(selectedInboxMessage.body);
+    setAnalysis(selectedInboxMessage.analysis);
+    setSavedScanId(null);
+    setShowMoreDetails(false);
+  }, [
+    mode,
+    selectedInboxMessage,
+    setChannel,
+    setSender,
+    setSubject,
+    setUrls,
+    setBody,
+    setAnalysis,
+    setSavedScanId,
+  ]);
+
+  // Automatic debounced scan whenever user types or pastes in "Check a Message" mode
+  useEffect(() => {
+    if (mode !== 'paste') return;
+
+    const trimmed = body.trim();
+    if (trimmed.length < 15) {
+      return;
+    }
+
+    const fingerprint = `${channel}::${sender.trim()}::${subject.trim()}::${urls.trim()}::${trimmed}`;
+    if (fingerprint === lastScannedKeyRef.current) {
+      return;
+    }
+
+    if (autoScanTimerRef.current) {
+      clearTimeout(autoScanTimerRef.current);
+    }
+
+    autoScanTimerRef.current = setTimeout(() => {
+      lastScannedKeyRef.current = fingerprint;
+      void onAnalyzeText({
+        body: trimmed,
+        sender,
+        subject,
+        urls: urls || extractUrlsFromText(trimmed),
+        channel,
+      })
+        .then((res) => {
+          setAnalysis(res);
+          setSavedScanId(null);
+        })
+        .catch(() => {
+          // Error is surfaced by parent analyzeError state
+        });
+    }, 750);
+
+    return () => {
+      if (autoScanTimerRef.current) {
+        clearTimeout(autoScanTimerRef.current);
+      }
+    };
+  }, [mode, body, sender, subject, urls, channel, onAnalyzeText, setAnalysis, setSavedScanId]);
+
+  const handleOpenPasteMode = () => {
+    setMode('paste');
+    lastScannedKeyRef.current = '';
+    onReset();
+    setShowMoreDetails(false);
+  };
+
+  const handleSelectInboxItem = (item: InboxMessageItem) => {
+    setMode('inbox');
+    setSelectedInboxId(item.id);
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -126,545 +291,490 @@ export function ScannerWorkspace({
     reader.onload = () => {
       const content = typeof reader.result === 'string' ? reader.result : '';
       const parsed = parseEmlText(content);
+      setMode('paste');
+      lastScannedKeyRef.current = '';
       setChannel('email');
-      if (parsed.sender) setSender(parsed.sender);
-      if (parsed.subject) setSubject(parsed.subject);
+      setSender(parsed.sender);
+      setSubject(parsed.subject);
       setUrls(parsed.urls);
       setBody(parsed.body);
-      setSelectedSampleId('');
+      setSavedScanId(null);
     };
     reader.readAsText(file);
     e.target.value = '';
   };
 
-  const handleAutoExtractUrls = () => {
-    const found = extractUrlsFromText(body);
-    if (found) {
-      setUrls(found);
-    }
-  };
+  const activeAnalysis = mode === 'inbox' ? selectedInboxMessage?.analysis ?? null : analysis;
+  const activeIsScanning =
+    mode === 'inbox'
+      ? selectedInboxMessage?.status === 'scanning' || selectedInboxMessage?.status === 'pending'
+      : isAnalyzing;
+  const activeError =
+    mode === 'inbox' ? selectedInboxMessage?.error ?? null : analyzeError;
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    await onAnalyze();
-  };
-
-  const classificationStyle =
-    analysis?.classification === 'phishing'
-      ? {
-          container: 'bg-red-50 border-red-200 text-red-900',
-          icon: <AlertOctagon className="w-5 h-5 text-red-600 shrink-0" />,
-          label: 'Phishing / Scam Detected',
-          scoreColor: 'text-red-600',
-        }
-      : analysis?.classification === 'suspicious'
-        ? {
-            container: 'bg-amber-50 border-amber-200 text-amber-900',
-            icon: <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />,
-            label: 'Suspicious — Manual Verification Recommended',
-            scoreColor: 'text-amber-600',
-          }
-        : {
-            container: 'bg-emerald-50 border-emerald-200 text-emerald-900',
-            icon: <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />,
-            label: 'Legitimate Message',
-            scoreColor: 'text-emerald-600',
-          };
-
-  const sortedCategoryProbs = analysis?.category_probabilities
-    ? Object.entries(analysis.category_probabilities)
-        .sort(([, a], [, b]) => b - a)
-        .slice(0, 4)
-    : [];
+  const activeEmoji = activeIsScanning
+    ? '⏳'
+    : activeAnalysis
+      ? activeAnalysis.risk_emoji || getRiskEmoji(activeAnalysis.classification)
+      : null;
 
   return (
     <div className="space-y-6">
-      {/* Quick Corpus Sample Strip */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900">
-              Benchmark Test Messages
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Load representative records modeled on naserabdullahalam/phishing-email-dataset or import an .eml file.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".eml,.txt,.msg"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FileUp className="w-3.5 h-3.5" />
-              Import .eml / .txt
-            </button>
-          </div>
+      {/* Friendly Mode Bar */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">
+            Your Automatic Message Helper
+          </h1>
+          <p className="text-base text-slate-600 mt-1">
+            I automatically check every email and text message and place one emoji beside it to show the risk.
+          </p>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-6 gap-2.5">
-          {BENCHMARK_SAMPLES.map((sample) => {
-            const isSelected = selectedSampleId === sample.id;
-            return (
-              <button
-                key={sample.id}
-                type="button"
-                onClick={() => handleLoadSample(sample)}
-                className={`text-left px-3 py-2.5 rounded-lg border transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-slate-900 border-slate-900 text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'
-                }`}
-              >
-                <div className="text-xs font-medium truncate">{sample.title}</div>
-                <div
-                  className={`text-[11px] mt-1 truncate ${
-                    isSelected ? 'text-slate-300' : 'text-slate-500'
-                  }`}
-                >
-                  {sample.corpusSource} · {sample.expectedLabel === 1 ? 'Threat' : 'Benign'}
-                </div>
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".eml,.txt,.msg"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileUp className="w-4 h-4" />
+            Open Email File
+          </button>
+
+          <button
+            type="button"
+            onClick={mode === 'inbox' ? handleOpenPasteMode : () => setMode('inbox')}
+            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {mode === 'inbox' ? 'Check a Message I Received' : 'Back to My Messages'}
+          </button>
         </div>
       </section>
 
-      {/* Main 2-Column Split: Input Form + AI Verdict Panel */}
+      {/* Main 2-Column Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Left Column: Message Composer / Inspector */}
-        <form
-          onSubmit={handleSubmit}
-          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between"
-        >
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
-              <div>
-                <h1 className="text-lg font-semibold text-slate-900">
-                  Message Inspector
-                </h1>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Paste suspicious email headers, body text, SMS, or chat messages for analysis.
-                </p>
-              </div>
-
-              {/* Channel Segmented Tabs */}
-              <div
-                role="tablist"
-                aria-label="Message channel"
-                className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={channel === 'email'}
-                  onClick={() => setChannel('email')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    channel === 'email'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Mail className="w-3.5 h-3.5" />
-                  Email
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={channel === 'sms'}
-                  onClick={() => setChannel('sms')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    channel === 'sms'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  SMS
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={channel === 'chat'}
-                  onClick={() => setChannel('chat')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    channel === 'chat'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  Chat
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label
-                  htmlFor="scan-sender"
-                  className="block text-xs font-medium text-slate-700 mb-1.5"
-                >
-                  Sender Address or Number
-                </label>
-                <input
-                  id="scan-sender"
-                  type="text"
-                  maxLength={256}
-                  value={sender}
-                  onChange={(e) => setSender(e.target.value)}
-                  placeholder="e.g. security@domain-check.com"
-                  className="w-full px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="scan-subject"
-                  className="block text-xs font-medium text-slate-700 mb-1.5"
-                >
-                  Subject / Header Line
-                </label>
-                <input
-                  id="scan-subject"
-                  type="text"
-                  maxLength={300}
-                  value={subject}
-                  onChange={(e) => setSubject(e.target.value)}
-                  placeholder="e.g. Urgent: Verify your account access"
-                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                />
-              </div>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label
-                  htmlFor="scan-urls"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Embedded URLs (optional)
-                </label>
-                <button
-                  type="button"
-                  onClick={handleAutoExtractUrls}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  Extract from body
-                </button>
-              </div>
-              <input
-                id="scan-urls"
-                type="text"
-                maxLength={2000}
-                value={urls}
-                onChange={(e) => setUrls(e.target.value)}
-                placeholder="https://example-login-verify.com/session"
-                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-              />
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label
-                  htmlFor="scan-body"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  Email or Message Content
-                </label>
-                <span className="text-xs font-mono tabular-nums text-slate-400">
-                  {body.length.toLocaleString()} / 20,000
-                </span>
-              </div>
-              <textarea
-                id="scan-body"
-                required
-                rows={11}
-                maxLength={20000}
-                value={body}
-                onChange={(e) => setBody(e.target.value)}
-                placeholder="Paste the full email or message body here..."
-                className="w-full px-3.5 py-3 text-sm leading-relaxed bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
-              />
-            </div>
+        {/* Left Column: Protected Inbox List */}
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+            <h2 className="text-base font-semibold text-slate-900">
+              Incoming Messages
+            </h2>
+            <span className="text-sm text-slate-500 whitespace-nowrap">
+              ✅ Safe · ⚠️ Caution · 🚨 Scam
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-5 mt-5 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedSampleId('');
-                onReset();
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-              Clear
-            </button>
+          <div className="divide-y divide-slate-100 flex-1 overflow-y-auto">
+            {inbox.map((item) => {
+              const isSelected = mode === 'inbox' && selectedInboxId === item.id;
+              const emoji =
+                item.status === 'scanning' || item.status === 'pending'
+                  ? '⏳'
+                  : item.analysis
+                    ? item.analysis.risk_emoji || getRiskEmoji(item.analysis.classification)
+                    : '⚠️';
 
-            <button
-              type="submit"
-              disabled={isAnalyzing || !body.trim()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <ShieldAlert className="w-4 h-4" />
-              {isAnalyzing ? 'Analyzing Message...' : 'Analyze Message'}
-            </button>
-          </div>
-        </form>
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectInboxItem(item)}
+                  className={`w-full text-left px-5 py-4 flex items-start gap-4 transition-colors cursor-pointer ${
+                    isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  {/* Emoji-only risk marker */}
+                  <span
+                    role="img"
+                    aria-label={getEmojiTitle(emoji)}
+                    title={getEmojiTitle(emoji)}
+                    className="text-2xl leading-none shrink-0 mt-0.5 select-none"
+                  >
+                    {emoji}
+                  </span>
 
-        {/* Right Column: Forensic Verdict Panel */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 flex flex-col">
-          <div className="flex items-center justify-between pb-4 border-b border-slate-100">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900">
-                Forensic Verdict
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Calibrated Decision 1 risk scoring &amp; indicator breakdown
-              </p>
-            </div>
-            {analysis && (
-              <span className="text-xs font-mono tabular-nums text-slate-500">
-                {analysis.channel.toUpperCase()}
-              </span>
-            )}
-          </div>
-
-          {analyzeError && (
-            <div className="mt-5 p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800">
-              <div className="font-semibold mb-1">Analysis Failed</div>
-              <p className="text-xs leading-relaxed">{analyzeError}</p>
-            </div>
-          )}
-
-          {isAnalyzing && (
-            <div className="flex-1 flex flex-col gap-4 py-6 animate-pulse">
-              <div className="h-14 bg-slate-100 rounded-lg" />
-              <div className="grid grid-cols-2 gap-3">
-                <div className="h-20 bg-slate-100 rounded-lg" />
-                <div className="h-20 bg-slate-100 rounded-lg" />
-                <div className="h-20 bg-slate-100 rounded-lg" />
-                <div className="h-20 bg-slate-100 rounded-lg" />
-              </div>
-              <div className="h-24 bg-slate-100 rounded-lg" />
-              <div className="h-32 bg-slate-100 rounded-lg" />
-            </div>
-          )}
-
-          {!isAnalyzing && !analysis && !analyzeError && (
-            <div className="flex-1 flex flex-col items-center justify-center text-center py-12 px-4">
-              <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-slate-500 mb-4">
-                <ShieldCheck className="w-6 h-6" />
-              </div>
-              <h3 className="text-sm font-semibold text-slate-900">
-                Ready to Evaluate
-              </h3>
-              <p className="text-xs text-slate-500 mt-2 max-w-xs leading-relaxed">
-                Submit an email, SMS, or chat message on the left to receive a calibrated risk score (0–100), threat classification, and quoted evidence indicators.
-              </p>
-            </div>
-          )}
-
-          {!isAnalyzing && analysis && (
-            <div className="flex-1 flex flex-col justify-between pt-5 space-y-5">
-              <div className="space-y-5">
-                {/* Classification Banner */}
-                <div className={`p-4 border rounded-lg flex items-start gap-3 ${classificationStyle.container}`}>
-                  <div className="mt-0.5">{classificationStyle.icon}</div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold">
-                      {classificationStyle.label}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-base font-semibold text-slate-900 truncate">
+                        {item.subject}
+                      </span>
+                      <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+                        {item.receivedAtLabel}
+                      </span>
                     </div>
-                    <div className="text-xs opacity-85 mt-1 flex flex-wrap items-center gap-1.5">
-                      <span>{THREAT_CATEGORY_LABELS[analysis.threat_category] ?? analysis.threat_category}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{analysis.dataset_match}</span>
+                    <div className="text-sm text-slate-600 truncate mt-0.5">
+                      {item.sender}
+                    </div>
+                    <div className="text-sm text-slate-500 truncate mt-1">
+                      {item.body.replace(/\s+/g, ' ').slice(0, 85)}...
                     </div>
                   </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Right Column: Large Readable Viewer OR Auto-Checking Paste Box */}
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between">
+          {mode === 'paste' ? (
+            <div className="space-y-5 flex-1 flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900">
+                    Paste or Type Any Message
+                  </h2>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    As soon as you paste it below, I will check it automatically.
+                  </p>
                 </div>
 
-                {/* Tabular Metrics Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-3">
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                    <div className="text-xs text-slate-500">Risk Score</div>
-                    <div className={`text-2xl font-semibold font-mono tabular-nums mt-1 ${classificationStyle.scoreColor}`}>
-                      {analysis.risk_score}
-                      <span className="text-xs font-normal text-slate-400"> / 100</span>
-                    </div>
-                  </div>
-
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                    <div className="text-xs text-slate-500">Phishing Probability</div>
-                    <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
-                      {(analysis.phishing_probability * 100).toFixed(1)}%
-                    </div>
-                  </div>
-
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                    <div className="text-xs text-slate-500">Urgency / Coercion</div>
-                    <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
-                      {(analysis.urgency_probability * 100).toFixed(1)}%
-                    </div>
-                  </div>
-
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                    <div className="text-xs text-slate-500">Model Confidence</div>
-                    <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
-                      {(analysis.confidence * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                </div>
-
-                {/* Threat Category Probabilities */}
-                {sortedCategoryProbs.length > 0 && (
-                  <div className="pt-4 border-t border-slate-100">
-                    <div className="text-xs font-semibold text-slate-700 mb-2.5">
-                      Category Distribution
-                    </div>
-                    <div className="space-y-2">
-                      {sortedCategoryProbs.map(([key, prob]) => (
-                        <div key={key} className="space-y-1">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-slate-600">
-                              {THREAT_CATEGORY_LABELS[key] ?? key}
-                            </span>
-                            <span className="font-mono tabular-nums text-slate-900">
-                              {(prob * 100).toFixed(1)}%
-                            </span>
-                          </div>
-                          <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${
-                                key === 'legitimate' ? 'bg-emerald-600' : 'bg-blue-600'
-                              }`}
-                              style={{ width: `${Math.max(2, Math.round(prob * 100))}%` }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Summary & Action */}
-                <div className="pt-4 border-t border-slate-100 space-y-3">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-700 mb-1">
-                      Forensic Summary
-                    </div>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      {analysis.summary}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="text-xs font-semibold text-slate-700 mb-1">
-                      Recommended Action
-                    </div>
-                    <p className="text-xs text-slate-800 leading-relaxed font-medium">
-                      {analysis.recommended_action}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Observable Indicators */}
-                {analysis.indicators.length > 0 && (
-                  <div className="pt-4 border-t border-slate-100">
-                    <div className="text-xs font-semibold text-slate-700 mb-2">
-                      Observable Signals
-                    </div>
-                    <ul className="space-y-1.5">
-                      {analysis.indicators.map((ind, idx) => (
-                        <li
-                          key={idx}
-                          className="text-xs text-slate-600 leading-relaxed flex items-start gap-2"
-                        >
-                          <span className="text-slate-400 font-mono tabular-nums shrink-0">
-                            {String(idx + 1).padStart(2, '0')}.
-                          </span>
-                          <span>{ind}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {/* Extracted URLs */}
-                {analysis.extracted_urls.length > 0 && (
-                  <div className="pt-4 border-t border-slate-100">
-                    <div className="text-xs font-semibold text-slate-700 mb-2">
-                      URL Inspection
-                    </div>
-                    <div className="space-y-2">
-                      {analysis.extracted_urls.map((u, idx) => (
-                        <div
-                          key={idx}
-                          className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
-                        >
-                          <div className="font-mono text-slate-900 break-all">
-                            {u.url}
-                          </div>
-                          <div className="text-slate-600 mt-1">
-                            {u.assessment}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Save to Firestore Footer Action */}
-              <div className="pt-4 mt-4 border-t border-slate-100 space-y-2">
-                {saveError && (
-                  <p className="text-xs text-red-600">{saveError}</p>
-                )}
-                {isSignedIn ? (
+                {/* Simple Channel Selector */}
+                <div
+                  role="tablist"
+                  aria-label="Message type"
+                  className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+                >
                   <button
                     type="button"
-                    disabled={isSaving || Boolean(savedScanId)}
-                    onClick={onSaveScan}
-                    className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
-                      savedScanId
-                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        : 'bg-slate-900 hover:bg-slate-800 text-white'
+                    role="tab"
+                    aria-selected={channel === 'email'}
+                    onClick={() => setChannel('email')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      channel === 'email'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    {savedScanId ? (
-                      <>
-                        <BookmarkCheck className="w-4 h-4" />
-                        Saved to Scan History
-                      </>
-                    ) : isSaving ? (
-                      'Saving Record...'
-                    ) : (
-                      <>
-                        <BookmarkPlus className="w-4 h-4" />
-                        Save to Scan History
-                      </>
-                    )}
+                    <Mail className="w-4 h-4" />
+                    Email
                   </button>
-                ) : (
                   <button
                     type="button"
-                    onClick={onSignIn}
-                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                    role="tab"
+                    aria-selected={channel === 'sms'}
+                    onClick={() => setChannel('sms')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      channel === 'sms'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
                   >
-                    Sign in with Google to Save Scan History
+                    <Smartphone className="w-4 h-4" />
+                    Text
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={channel === 'chat'}
+                    onClick={() => setChannel('chat')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      channel === 'chat'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    Chat
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <textarea
+                  id="auto-paste-body"
+                  rows={7}
+                  maxLength={20000}
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  placeholder="Paste the email or text message here..."
+                  className="w-full px-4 py-3.5 text-base leading-relaxed bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-y"
+                />
+                <div className="flex items-center justify-between mt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowExtraFields((v) => !v)}
+                    className="inline-flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    {showExtraFields ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                    {showExtraFields ? 'Hide sender & subject' : 'Add sender or subject (optional)'}
+                  </button>
+
+                  {body.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        lastScannedKeyRef.current = '';
+                        onReset();
+                      }}
+                      className="inline-flex items-center gap-1.5 text-sm text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Clear text
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showExtraFields && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                  <input
+                    type="text"
+                    maxLength={256}
+                    value={sender}
+                    onChange={(e) => setSender(e.target.value)}
+                    placeholder="Who sent it? (optional)"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                  <input
+                    type="text"
+                    maxLength={300}
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    placeholder="Subject line (optional)"
+                    className="w-full px-3.5 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+              )}
+
+              {/* Auto-Scan Emoji Result Box */}
+              <div className="pt-4 border-t border-slate-100 mt-auto">
+                {activeError && (
+                  <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-sm text-red-800">
+                    {activeError}
+                  </div>
+                )}
+
+                {!activeError && body.trim().length < 15 && (
+                  <p className="text-base text-slate-500 py-4">
+                    Paste at least a sentence above and I will automatically check it for you.
+                  </p>
+                )}
+
+                {!activeError && body.trim().length >= 15 && activeIsScanning && (
+                  <div className="flex items-center gap-4 p-5 bg-slate-50 border border-slate-200 rounded-xl">
+                    <span className="text-4xl leading-none select-none" aria-label="Checking">
+                      ⏳
+                    </span>
+                    <div className="text-base text-slate-700 font-medium">
+                      Checking this message for you...
+                    </div>
+                  </div>
+                )}
+
+                {!activeError && !activeIsScanning && activeAnalysis && activeEmoji && (
+                  <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
+                    <div className="flex items-start gap-4">
+                      <span
+                        role="img"
+                        aria-label={getEmojiTitle(activeEmoji)}
+                        title={getEmojiTitle(activeEmoji)}
+                        className="text-5xl leading-none shrink-0 select-none"
+                      >
+                        {activeEmoji}
+                      </span>
+                      <div className="space-y-2">
+                        <p className="text-lg font-medium text-slate-900 leading-snug">
+                          {activeAnalysis.summary}
+                        </p>
+                        <p className="text-base text-slate-700 leading-relaxed">
+                          {activeAnalysis.recommended_action}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setShowMoreDetails((v) => !v)}
+                        className="text-sm font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        {showMoreDetails ? 'Hide clues' : 'Why did I mark this?'}
+                      </button>
+
+                      {isSignedIn ? (
+                        <button
+                          type="button"
+                          disabled={isSaving || Boolean(savedScanId)}
+                          onClick={onSaveScan}
+                          className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                            savedScanId
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white'
+                          }`}
+                        >
+                          {savedScanId ? (
+                            <>
+                              <BookmarkCheck className="w-4 h-4" />
+                              Saved
+                            </>
+                          ) : isSaving ? (
+                            'Saving...'
+                          ) : (
+                            <>
+                              <BookmarkPlus className="w-4 h-4" />
+                              Save to History
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onSignIn}
+                          className="text-sm font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                        >
+                          Sign in with Google to save
+                        </button>
+                      )}
+                    </div>
+
+                    {showMoreDetails && activeAnalysis.indicators.length > 0 && (
+                      <ul className="pt-3 border-t border-slate-200 space-y-1.5 text-sm text-slate-700">
+                        {activeAnalysis.indicators.map((clue, idx) => (
+                          <li key={idx}>• {clue}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
+          ) : (
+            /* Inbox Selected Message View */
+            selectedInboxMessage && (
+              <div className="flex-1 flex flex-col justify-between space-y-5">
+                <div className="space-y-5">
+                  {/* Header with Emoji Risk Indicator */}
+                  <div className="flex items-start gap-4 pb-5 border-b border-slate-200">
+                    <span
+                      role="img"
+                      aria-label={getEmojiTitle(activeEmoji ?? '⏳')}
+                      title={getEmojiTitle(activeEmoji ?? '⏳')}
+                      className="text-5xl leading-none shrink-0 select-none mt-0.5"
+                    >
+                      {activeEmoji ?? '⏳'}
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <h2 className="text-xl font-semibold text-slate-900 leading-snug">
+                        {selectedInboxMessage.subject}
+                      </h2>
+                      <div className="text-sm text-slate-600 mt-1 break-all">
+                        From: {selectedInboxMessage.sender} · {selectedInboxMessage.receivedAtLabel}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Plain-Language Assistant Guidance */}
+                  {activeIsScanning && (
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-base text-slate-700">
+                      ⏳ Checking this message automatically for you...
+                    </div>
+                  )}
+
+                  {activeError && (
+                    <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-sm text-red-800">
+                      {activeError}
+                    </div>
+                  )}
+
+                  {!activeIsScanning && activeAnalysis && (
+                    <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                      <p className="text-base font-medium text-slate-900 leading-relaxed">
+                        {activeAnalysis.summary}
+                      </p>
+                      <p className="text-base text-slate-700 leading-relaxed">
+                        {activeAnalysis.recommended_action}
+                      </p>
+
+                      {activeAnalysis.indicators.length > 0 && (
+                        <div className="pt-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowMoreDetails((v) => !v)}
+                            className="text-sm font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                          >
+                            {showMoreDetails ? 'Hide clues' : 'See why I flagged this'}
+                          </button>
+                          {showMoreDetails && (
+                            <ul className="mt-2.5 space-y-1.5 text-sm text-slate-700">
+                              {activeAnalysis.indicators.map((clue, idx) => (
+                                <li key={idx}>• {clue}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Readable Message Body */}
+                  <div className="pt-2">
+                    <div className="text-xs font-semibold text-slate-500 mb-2">
+                      Original Message
+                    </div>
+                    <div className="p-5 bg-white border border-slate-200 rounded-xl text-base leading-relaxed text-slate-800 whitespace-pre-wrap break-words max-h-[300px] overflow-y-auto">
+                      {selectedInboxMessage.body}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Save Action Footer */}
+                <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                  {saveError && <p className="text-sm text-red-600">{saveError}</p>}
+                  <div className="ml-auto">
+                    {isSignedIn ? (
+                      <button
+                        type="button"
+                        disabled={!activeAnalysis || isSaving || Boolean(savedScanId)}
+                        onClick={onSaveScan}
+                        className={`inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg transition-colors cursor-pointer ${
+                          savedScanId
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : 'bg-slate-900 hover:bg-slate-800 text-white disabled:bg-slate-300'
+                        }`}
+                      >
+                        {savedScanId ? (
+                          <>
+                            <BookmarkCheck className="w-4 h-4" />
+                            Saved to History
+                          </>
+                        ) : isSaving ? (
+                          'Saving...'
+                        ) : (
+                          <>
+                            <BookmarkPlus className="w-4 h-4" />
+                            Save to My History
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onSignIn}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                      >
+                        Sign in with Google to Save
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
           )}
-        </div>
+        </section>
       </div>
     </div>
   );
